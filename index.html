@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'sha256-Ur+9PresLu8/7bOneBfLoEIECjoNrK+4NAH2iZHPHPI=' 'sha256-BTAdvspMfW4ei+RQkSqZHrXRN+dWHiPDNHKc7CeLd6Q='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'sha256-Ur+9PresLu8/7bOneBfLoEIECjoNrK+4NAH2iZHPHPI=' 'sha256-WngQIkZpT+aE8adsksm8G+C0HWDC2NZNRCYzI9fM27Y='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1537,6 +1537,8 @@ const ignoreList = () => (Array.isArray(settings().ignoreTexts) ? settings().ign
 const ignoredText = txt => { const t = norm(String(txt || "")).replace(/\s+/g, " ").toLowerCase(); return ignoreList().some(k => t.includes(norm(k).replace(/\s+/g, " ").toLowerCase())); };
 /* "we received your refund request … will be added once the merchant pays" is a promise, not money: the real refund text comes later */
 const PENDING_RE = /استلام الطلب لرد|بمجرد استلام المبلغ|refund request (?:has been )?received|will be credited once/i;
+/* the bank refused it: no money moved (e.g. "تم رفض المعاملة … خطأ في إدخال تاريخ انتهاء البطاقة") */
+const DECLINED_RE = /تم رفض|رفض المعاملة|لم تتم المعاملة|\bdeclined\b|was rejected|\bunsuccessful\b|could not be (?:completed|processed)/i;
 const OTP_RE = /\b(otp|one[- ]time|verification|password|passcode)\b|رمز|كلمة المرور|كود التفعيل/i;
 const BANK_RE = /card|بطاقة|حساب|account|cib|19666|apple pay|تحويل/i;
 /* a refund into your account is a refund (it lowers that category), so it is checked before money in */
@@ -1643,7 +1645,7 @@ function parseShortcutFile(text) {
     if (parts.length < 2) continue;
     const sms = parts.slice(3).join(" | ").trim();
     if (sms) {
-      if (OTP_RE.test(sms) || PENDING_RE.test(sms)) continue;
+      if (OTP_RE.test(sms) || PENDING_RE.test(sms) || DECLINED_RE.test(sms)) continue;
       const cardId = detectCard(line);
       if (!cardId && !BANK_RE.test(sms)) continue;
       if (!cardId && notMyCard(sms)) continue;
@@ -1722,7 +1724,7 @@ function parseSms(text) {
   return msgs.map(m => {
     const amount = amountIn(m);
     if (!amount) return null;
-    if (OTP_RE.test(m) || PENDING_RE.test(m) || ignoredText(m)) return null;
+    if (OTP_RE.test(m) || PENDING_RE.test(m) || DECLINED_RE.test(m) || ignoredText(m)) return null;
     const kind = kindOf(m);
     return { id: "m_" + hash(m), date: parseDate(dateIn(m), order) || todayStr(), time: parseTime(m), amount,
       merchant: shopFor(m, kind), raw: m, source: "sms", kind, cardId: detectCard(m) };
@@ -2193,6 +2195,7 @@ async function processInbox() {
       if (t.deleted || t.source !== "sync" || !t.raw) continue;
       const body = String(t.raw).split("|").slice(3).join("|"), up = {};
       if (t.kind === "income" && /تم اضافة المعاملة|تم إضافة المعاملة/.test(body)) up.kind = "refund";
+      if (DECLINED_RE.test(body)) up.deleted = true;
       if ((t.kind || "expense") === "expense" && cc0 && pay0 > 0 && Math.abs((+t.amount || 0) - pay0) <= 1 && /transfer to\s+another account|تحويل (?:إلى|الى) حساب آخر/i.test(body)) Object.assign(up, { kind: "payment", merchant: "Credit card payment", categoryId: "debt", cardId: cc0.id });
       if (!t.timeGuess && body && !parseTime(body)) up.timeGuess = true;
       if (/^another account$/i.test(t.merchant || "") && !up.merchant) up.merchant = "Bank transfer";
