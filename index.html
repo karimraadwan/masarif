@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'sha256-Ur+9PresLu8/7bOneBfLoEIECjoNrK+4NAH2iZHPHPI=' 'sha256-WngQIkZpT+aE8adsksm8G+C0HWDC2NZNRCYzI9fM27Y='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'sha256-Ur+9PresLu8/7bOneBfLoEIECjoNrK+4NAH2iZHPHPI=' 'sha256-V3wo2R7ruavJfO3RvkwjPNU8OgAbHfQyds5xO3GaDXU='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1526,6 +1526,19 @@ const numsOf = c => String((c && c.last4) || "").split(/\D+/).filter(x => x.leng
 const cards = () => (settings().cards || []).filter(c => c && c.id).map(c => Object.assign({}, c, { nums: numsOf(c), last4: numsOf(c)[0] || "" }));
 const payMethods = () => cards().concat([CASH]);
 const cardById = id => payMethods().find(c => c.id === id) || null;
+/* bank texts and the main balance belong to the first bank account; any other one (e.g. onebank) keeps its own balance */
+const otherBanks = () => cards().filter(c => c.type !== "credit").slice(1);
+const debitIdSet = () => new Set(cards().filter(c => c.type !== "credit").slice(0, 1).map(c => c.id));
+const mainIncome = t => t.kind === "income" && !otherBanks().some(c => c.id === t.cardId);
+/* balance you typed + what moved since + daily interest (c.rate, yearly).
+   shortcut: simple interest from the last typed balance, retype the balance when the bank's figure drifts */
+function otherBalance(c) {
+  const today = todayStr(), grow = (v, from) => v * (1 + (+c.rate || 0) * daysDiff(from, today) / 365);
+  return S.txns.reduce((a, t) => {
+    if (t.deleted || t.cardId !== c.id || !t.date || t.date > today || !afterSnap(t, c.asOf, c.asOfTime)) return a;
+    return a + grow((t.kind === "income" || t.kind === "refund" ? 1 : -1) * (+t.amount || 0), t.date);
+  }, c.asOf ? grow(+c.balance || 0, c.asOf) : 0);
+}
 const creditCard = () => cards().find(c => c.type === "credit") || null;
 const cardColor = c => c ? (safeCol(c.color) || TYPE_COLOR[c.type] || "#64748B") : NONE_COLOR;
 const cardLabel = c => c ? c.name + (c.last4 ? " ••" + c.last4 : "") : "Card not set";
@@ -1736,7 +1749,7 @@ const signed = t => isFlow(t) ? 0 : (t.kind === "refund" ? -1 : 1) * (+t.amount 
 /* A purchase can be split across categories: t.splits = [{categoryId, amount}] */
 const catParts = t => Array.isArray(t.splits) && t.splits.length > 1 ? t.splits.map(p => ({ categoryId: p.categoryId || null, v: (t.kind === "refund" ? -1 : 1) * (+p.amount || 0) })) : [{ categoryId: t.categoryId, v: signed(t) }];
 const groupOfCat = id => { const c = catById(id); return c ? (c.group || "need") : "none"; };
-function activeFixed(key) { return (settings().fixed || []).filter(f => (+f.amount || 0) > 0 && (!f.until || key <= f.until)); }
+function activeFixed(key) { return (settings().fixed || []).filter(f => (+f.amount || 0) > 0 && (!f.from || key >= f.from) && (!f.until || key <= f.until)); }
 function periodData(key) {
   const tx = S.txns.filter(t => !t.deleted && inP(t.date, key));
   const byCat = {}, byGroup = { need: 0, want: 0, debt: 0, none: 0 }, byCard = {}, cardCount = {};
@@ -1841,21 +1854,21 @@ function inAnchor(an, debitIds) {
   for (const t of S.txns) {
     if (t.deleted || !t.date || t.timeGuess || tKey(t) <= tKey(prev.t) || tKey(t) > tKey(an.t)) continue;
     const v = +t.amount || 0;
-    if (t.kind === "income") exp += v; else if (t.kind === "payment") exp -= v; else if (debitIds.has(t.cardId)) exp += t.kind === "refund" ? v : -v;
+    if (mainIncome(t)) exp += v; else if (t.kind === "payment") exp -= v; else if (debitIds.has(t.cardId)) exp += t.kind === "refund" ? v : -v;
   }
   let gap = exp - an.v; const out = new Set();
   for (const t of guess.sort((x, y) => (+y.amount || 0) - (+x.amount || 0))) { const v = +t.amount || 0; if (gap - v > -Math.max(50, v * 0.01)) { out.add(t.id); gap -= v; } }
   return out;
 }
 function accountNow() {
-  const a = settings().account, debitIds = new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+  const a = settings().account, debitIds = debitIdSet();
   const an = textAnchor(debitIds, balanceFromText, a.asOf, a.asOfTime), inside = an ? inAnchor(an, debitIds) : new Set();
   const after = t => an ? tKey(t) > tKey(an.t) && !inside.has(t.id) : afterSnap(t, a.asOf, a.asOfTime);
   let out = 0, inn = 0;
   for (const t of S.txns) {
     if (t.deleted || !t.date || t.date > todayStr() || !after(t)) continue;
     const v = +t.amount || 0;
-    if (t.kind === "income") inn += v;
+    if (mainIncome(t)) inn += v;
     else if (t.kind === "payment") out += v;
     else if (debitIds.has(t.cardId)) { if (t.kind === "refund") inn += v; else out += v; }
   }
@@ -2846,6 +2859,7 @@ function openBalances() {
     <p class="small muted" style="margin:0">Copy these from the CIB app. From now on Masarif adds your new purchases and payments to them by itself.</p>
     <form id="bForm" style="display:flex;flex-direction:column;gap:12px">
       <label class="field"><span>Bank account: available balance</span><div class="affix"><input type="text" inputmode="decimal" class="money-in" id="bAcc" value="${an.set ? fmtIn(Math.round(an.now * 100) / 100) : ""}" autocomplete="off"><span>EGP</span></div></label>
+      ${otherBanks().map(c => `<label class="field"><span>${esc(c.name)}: balance</span><div class="affix"><input type="text" inputmode="decimal" class="money-in" data-bother="${esc(c.id)}" value="${fmtIn(Math.round(otherBalance(c) * 100) / 100)}" autocomplete="off"><span>EGP</span></div></label>`).join("")}
       <label class="field"><span>Credit card: outstanding amount</span><div class="affix"><input type="text" inputmode="decimal" class="money-in" id="bCc" value="${cn.now ? fmtIn(Math.round(cn.now * 100) / 100) : ""}" autocomplete="off"><span>EGP</span></div></label>
       <div class="grid2">
         <label class="field"><span>Credit limit</span><div class="affix"><input type="text" inputmode="decimal" class="money-in" id="bLim" value="${cc && cc.limit ? fmtIn(cc.limit) : ""}" autocomplete="off"><span>EGP</span></div></label>
@@ -2864,6 +2878,7 @@ function openBalances() {
     if ($("#bCc").value.trim()) doc.card = Object.assign({}, cur.card, { balance: numIn($("#bCc").value), asOf: d, asOfTime: tm, peak: Math.max(+cur.card.peak || 0, +cur.card.balance || 0, numIn($("#bCc").value)) });
     doc.card = Object.assign({}, cur.card, doc.card || {}, { dueDate: $("#bDue").value || "" });
     if (cc) doc.cards = (cur.cards || []).map(c => c.id === cc.id ? Object.assign({}, c, { limit: numIn($("#bLim").value) }) : c);
+    sheet.querySelectorAll("[data-bother]").forEach(el => { if (el.value.trim() && el.value !== el.defaultValue) doc.cards = (doc.cards || cur.cards || []).map(c => c.id === el.dataset.bother ? Object.assign({}, c, { balance: numIn(el.value), asOf: d, asOfTime: tm }) : c); });
     $("#bMsg").textContent = "Saving…";
     try { await db.doc("settings/main").set(doc); S.settings = doc; closeSheet(); render(true); }
     catch { $("#bMsg").textContent = "Couldn't save. Try again."; }
@@ -3389,10 +3404,10 @@ function renderSetup() {
   const fxSub = f => {
     const dayTxt = +f.day ? "Day " + Math.round(+f.day) + " · " : "";
     if (!f.until) return dayTxt + "Every month";
-    const left = monthsBetween(curKey(), f.until) + 1;
-    return `${dayTxt}Until ${monthLabel(f.until)} · ${left > 0 ? left + " payment" + (left === 1 ? "" : "s") + " left" : "finished"}`;
+    const wait = f.from && f.from > curKey(), left = monthsBetween(wait ? f.from : curKey(), f.until) + 1;
+    return `${dayTxt}${wait ? `From ${monthLabel(f.from)} · until` : "Until"} ${monthLabel(f.until)} · ${left > 0 ? left + " payment" + (left === 1 ? "" : "s") + " left" : "finished"}`;
   };
-  const fxTotal = () => fixed.filter(f => !f.until || curKey() <= f.until).reduce((a, f) => a + (+f.amount || 0), 0);
+  const fxTotal = () => fixed.filter(f => (!f.from || curKey() >= f.from) && (!f.until || curKey() <= f.until)).reduce((a, f) => a + (+f.amount || 0), 0);
   const drawFixed = () => {
     $("#fixedRows").innerHTML = fixed.map((f, i) => {
       const open = i === openFx, col = PALETTE[(i * 3 + 1) % PALETTE.length];
@@ -3501,13 +3516,13 @@ function renderSetup() {
     const newStart = +$("#sStart").value || 1;
     const doc = Object.assign({}, S.settings || {}, {
       startDay: newStart,
-      cards: cfg.filter(c => String(c.name || "").trim() || c.last4).map(c => ({ id: c.id, name: String(c.name || "").trim() || TYPE_NAME[c.type === "credit" ? "credit" : "debit"], type: c.type === "credit" ? "credit" : "debit", last4: String(c.last4 || ""), limit: +c.limit || 0, color: c.color || "" })),
+      cards: cfg.filter(c => String(c.name || "").trim() || c.last4).map(c => Object.assign({}, c, { id: c.id, name: String(c.name || "").trim() || TYPE_NAME[c.type === "credit" ? "credit" : "debit"], type: c.type === "credit" ? "credit" : "debit", last4: String(c.last4 || ""), limit: +c.limit || 0, color: c.color || "" })),
       defaultCardId: $("#sDefCard").value,
       salary: numIn($("#sSalary").value),
       weekLimit: numIn($("#sWeek").value),
       fuelPrice: numIn($("#sFuelP").value) || 0,
       appleSubs: $("#sApple").value.split(/\n+/).map(l => { const p = l.split(","); return { name: (p[0] || "").trim(), amount: numIn(p[1] || ""), day: Math.min(31, Math.max(0, Math.round(numIn(p[2] || "")))) || "" }; }).filter(a => a.name && a.amount > 0),
-      fixed: fixed.filter(f => String(f.name).trim() && +f.amount).map(f => ({ name: String(f.name).trim(), amount: +f.amount, until: f.until || "", day: Math.min(31, Math.max(0, Math.round(+f.day || 0))) })),
+      fixed: fixed.filter(f => String(f.name).trim() && +f.amount).map(f => ({ name: String(f.name).trim(), amount: +f.amount, ...(f.from ? { from: f.from } : {}), until: f.until || "", day: Math.min(31, Math.max(0, Math.round(+f.day || 0))) })),
       card: Object.assign({}, st.card, { balance: numIn($("#cBal").value), rate: numIn($("#cRate").value) / 100, payment: numIn($("#cPay").value), asOf: $("#cAsOf").value || "", asOfTime: ($("#cAsOf").value || "") === st.card.asOf && numIn($("#cBal").value) === +st.card.balance ? (st.card.asOfTime || "") : "" }),
       dateOrder: $("#sOrder").value
     });
@@ -4170,7 +4185,7 @@ function healthOf() {
   if (base) { const before = dayN > 1 ? weekSpend(ws, addDays(today, -1)) : 0, spent = weekSpend(today, today); al = { base, spent, left: base * dayN - before - spent }; }
   /* the bank's share for today = what you could spend per day as the day started, minus what you've already spent today.
      (A card payment isn't spending: it lowers the balance for the rest of the month instead of using up today.) */
-  const debitIds = new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+  const debitIds = debitIdSet();
   let bankToday = 0; for (const t of S.txns) if (!t.deleted && t.date === today && debitIds.has(t.cardId) && isSpend(t)) bankToday += signed(t);
   const spentToday = weekSpend(today, today), dayStart = Math.max(0, free + bankToday) / days;
   const bankLeft = an.set ? dayStart - spentToday : perDay;
@@ -4358,12 +4373,12 @@ function carryOver() {
   let cut;
   if (sal.length) { const last = sal[sal.length - 1]; cut = tKey(sal.find(t => Math.abs(daysDiff(t.date, last.date)) <= 1)); }
   else { const ps = pStart(curKey()); if (daysDiff(ps, today) > 7) return null; cut = ps + " 00:00"; }
-  const debitIds = new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+  const debitIds = debitIdSet();
   let bal = an.now;
   for (const t of S.txns) {
     if (t.deleted || !t.date || t.date > today || tKey(t) < cut) continue;
     const v = +t.amount || 0;
-    if (t.kind === "income") bal -= v;
+    if (mainIncome(t)) bal -= v;
     else if (t.kind === "payment") bal += v;
     else if (debitIds.has(t.cardId)) bal += t.kind === "refund" ? -v : v;
   }
@@ -5074,7 +5089,7 @@ function emergencyHero() {
 function forecastData() {
   const an = accountNow(); if (!an.set) return null;
   const today = todayStr(), key = curKey(), end = pNext(key);
-  const debitIds = new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+  const debitIds = debitIdSet();
   const since = addDays(today, -42);
   const recur = new Set((S.recurring || []).map(r => r.id));
   const bc = {};
@@ -5818,12 +5833,12 @@ function gapCheck() {
   const B = log[log.length - 1]; let A = null;
   for (let i = log.length - 2; i >= 0; i--) if (daysDiff(log[i].d, B.d) >= 3) { A = log[i]; break; }
   if (!A) return { need: true };
-  const debitIds = new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+  const debitIds = debitIdSet();
   let out = 0, inn = 0;
   for (const t of S.txns) {
     if (t.deleted || !t.date || !afterSnap(t, A.d, A.t) || afterSnap(t, B.d, B.t)) continue;
     const v = +t.amount || 0;
-    if (t.kind === "income") inn += v; else if (t.kind === "payment") out += v; else if (debitIds.has(t.cardId)) { if (t.kind === "refund") inn += v; else out += v; }
+    if (mainIncome(t)) inn += v; else if (t.kind === "payment") out += v; else if (debitIds.has(t.cardId)) { if (t.kind === "refund") inn += v; else out += v; }
   }
   const expected = A.b - out + inn, gap = Math.round(expected - B.b);
   return { A, B, out, inn, expected, gap };
@@ -6155,16 +6170,16 @@ const ACCT_VIEWS = () => {
   const out = [["all", "All"]];
   for (const c of cards()) if (c.type === "credit") out.push([c.id, "Credit card" + (c.last4 ? " ••" + c.last4 : "")]);
   const d = cards().find(c => c.type !== "credit");
-  out.push(["account", "Bank account" + (d && d.last4 ? " ••" + d.last4 : "")], [CASH.id, "Cash"]);
+  out.push(["account", "Bank account" + (d && d.last4 ? " ••" + d.last4 : "")], ...otherBanks().map(c => [c.id, c.name]), [CASH.id, "Cash"]);
   return out;
 };
-const debitIdSet = () => new Set(cards().filter(c => c.type !== "credit").map(c => c.id));
+
 function inView(t, v) {
   if (v === "all") return true;
-  if (v === "account") return t.kind === "income" || t.kind === "payment" || (debitIdSet().has(t.cardId) && (t.kind === "expense" || t.kind === "refund"));
+  if (v === "account") return mainIncome(t) || t.kind === "payment" || (debitIdSet().has(t.cardId) && (t.kind === "expense" || t.kind === "refund"));
   const c = cardById(v); if (!c) return false;
   if (c.type === "credit") return t.cardId === v ? t.kind !== "income" : t.kind === "payment" && (!t.cardId || !cardById(t.cardId) || cardById(t.cardId).type === "credit");
-  return t.cardId === v && (t.kind === "expense" || t.kind === "refund");
+  return t.cardId === v && (t.kind !== "payment");
 }
 /* bank balance after each transaction, worked out from your last balance update */
 function accountBalances() {
@@ -6196,6 +6211,8 @@ function acctHeader(v) {
       <b class="ah-big num">${money(cn.now)}</b>${lim ? `<div class="cm-bar"><i style="width:${Math.min(100, cn.now / lim * 100).toFixed(1)}%"></i></div>` : ""}
       <div class="ah-kpis"><span>Bought <b class="num">${fmt(sum("expense") - sum("refund"))}</b></span><span>Paid <b class="num goodtxt">${fmt(sum("payment"))}</b></span><span class="muted">${per}</span></div></div>`;
   }
+  if (c && c.type === "debit") return `<div class="card acct-h"><div class="ah-top"><span>${esc(c.name)}</span><span class="small muted">${+c.rate ? `earning ${+(c.rate * 100).toFixed(2)}% a year` : "from what you recorded"}</span></div>
+    <b class="ah-big num">${money(otherBalance(c))}</b><div class="ah-kpis"><span>In <b class="num goodtxt">+${fmt(sum("income") + sum("refund"))}</b></span><span>Out <b class="num">−${fmt(sum("expense"))}</b></span><span class="muted">${per}</span></div></div>`;
   return `<div class="card acct-h"><div class="ah-top"><span>${c && c.type === "cash" ? "Cash" : "Debit card ••" + esc((c && c.last4) || "")}</span><span class="small muted">${per}</span></div>
     <b class="ah-big num">${money(sum("expense") - sum("refund"))}</b><div class="ah-kpis"><span>${plural(list.filter(t => t.kind === "expense").length, "purchase")}</span>${c && c.type !== "cash" ? `<span class="muted"></span>` : ""}</div></div>`;
 }
